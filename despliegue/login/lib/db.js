@@ -56,6 +56,20 @@ db.exec(`
     updated_at      TEXT    NOT NULL DEFAULT (datetime('now'))
   );
   INSERT OR IGNORE INTO bloqueo (id) VALUES (1);
+
+  -- (19-12-2026) EL BLOQUEO VA POR DIRECCION. Con una sola cuenta de fallos
+  -- para toda la instalacion, cualquiera en internet dejaba a todos fuera:
+  -- 8 contrasenas malas cada 15 minutos (dentro de los limites de nginx y de
+  -- express) y el dueno recibia «Acceso bloqueado» hasta que alguien lo
+  -- desbloqueaba en la consola. Ahora se bloquea la direccion que falla; la
+  -- tabla de arriba se queda (la limpia user.js unlock) pero el login ya no la
+  -- usa.
+  CREATE TABLE IF NOT EXISTS bloqueo_ip (
+    ip              TEXT    PRIMARY KEY,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    locked_until    TEXT,
+    updated_at      TEXT    NOT NULL DEFAULT (datetime('now'))
+  );
 `);
 
 const stmt = {
@@ -97,24 +111,33 @@ const stmt = {
   ),
   // Las cuentas contra las que se comprueba la contrasena (ver lib/acceso.js).
   listActive: db.prepare('SELECT * FROM users WHERE is_active = 1 ORDER BY id'),
-  // El bloqueo del acceso entero.
-  bloqueoLeer:  db.prepare('SELECT * FROM bloqueo WHERE id = 1'),
-  bloqueoFallo: db.prepare(`
-    UPDATE bloqueo SET failed_attempts = failed_attempts + 1, updated_at = datetime('now')
-    WHERE id = 1
-  `),
-  // Un bloqueo que ya vencio: se empieza a contar de cero (este fallo es el 1).
-  bloqueoReiniciar: db.prepare(`
-    UPDATE bloqueo SET failed_attempts = 1, locked_until = NULL, updated_at = datetime('now')
-    WHERE id = 1
-  `),
-  bloqueoBloquear: db.prepare(`
-    UPDATE bloqueo SET locked_until = datetime('now', ?), updated_at = datetime('now')
-    WHERE id = 1
-  `),
+  // El bloqueo del acceso entero (el de antes: solo lo limpia `user.js unlock`).
   bloqueoLimpiar: db.prepare(`
     UPDATE bloqueo SET failed_attempts = 0, locked_until = NULL, updated_at = datetime('now')
     WHERE id = 1
+  `),
+  // El bloqueo de una direccion.
+  ipLeer: db.prepare('SELECT * FROM bloqueo_ip WHERE ip = ?'),
+  ipFallo: db.prepare(`
+    INSERT INTO bloqueo_ip (ip, failed_attempts) VALUES (?, 1)
+    ON CONFLICT(ip) DO UPDATE SET failed_attempts = failed_attempts + 1, updated_at = datetime('now')
+  `),
+  // Un bloqueo que ya vencio: se empieza a contar de cero (este fallo es el 1).
+  ipReiniciar: db.prepare(`
+    UPDATE bloqueo_ip SET failed_attempts = 1, locked_until = NULL, updated_at = datetime('now')
+    WHERE ip = ?
+  `),
+  // Solo si no estaba ya bloqueada: un fallo a la vez que otro no alarga el bloqueo.
+  ipBloquear: db.prepare(`
+    UPDATE bloqueo_ip SET locked_until = datetime('now', ?), updated_at = datetime('now')
+    WHERE ip = ? AND (locked_until IS NULL OR locked_until <= datetime('now'))
+  `),
+  ipLimpiar: db.prepare('DELETE FROM bloqueo_ip WHERE ip = ?'),
+  ipLimpiarTodo: db.prepare('DELETE FROM bloqueo_ip'),
+  // Lo viejo no se guarda para siempre: una direccion sin fallos en un dia sale.
+  ipCaducar: db.prepare(`
+    DELETE FROM bloqueo_ip WHERE updated_at < datetime('now', '-1 day')
+      AND (locked_until IS NULL OR locked_until <= datetime('now'))
   `),
 };
 
@@ -128,37 +151,56 @@ function lockRemainingMinutes(user) {
 }
 
 /* ------------------------------------------------ el bloqueo del acceso ----
- * Una sola cuenta de fallos para toda la instalacion (ver la tabla `bloqueo`).
- * Es el mismo comportamiento que tenia el bloqueo por cuenta --N fallos, M
- * minutos, configurables en el .env-- aplicado a la unica puerta que hay. */
+ * Por DIRECCION (19-12-2026; antes una sola cuenta para toda la instalacion,
+ * ver la tabla `bloqueo_ip`). N fallos seguidos desde una direccion, M minutos
+ * sin entrar desde ella; las demas entran. Configurables en el .env. */
 
-/** Minutos que le quedan al bloqueo del acceso, o 0. */
-function minutosDeBloqueo() {
-  return lockRemainingMinutes(stmt.bloqueoLeer.get());
+function _ip(ip) {
+  return String(ip || 'sin-direccion');
 }
 
-/** Apunta un fallo y devuelve cuantos van seguidos. */
-function registrarFallo() {
-  const fila = stmt.bloqueoLeer.get() || {};
+/** Minutos que le quedan al bloqueo de esta direccion, o 0. */
+function minutosDeBloqueo(ip) {
+  return lockRemainingMinutes(stmt.ipLeer.get(_ip(ip)));
+}
+
+/** Apunta un fallo de esta direccion y devuelve cuantos lleva seguidos. */
+function registrarFallo(ip) {
+  const clave = _ip(ip);
+  const fila = stmt.ipLeer.get(clave);
   // Si habia un bloqueo y ya ha vencido, la racha anterior no cuenta: esto es
   // el primer fallo de la nueva.
-  if (fila.locked_until && lockRemainingMinutes(fila) === 0) {
-    stmt.bloqueoReiniciar.run();
+  if (fila && fila.locked_until && lockRemainingMinutes(fila) === 0) {
+    stmt.ipReiniciar.run(clave);
     return 1;
   }
-  stmt.bloqueoFallo.run();
-  return (stmt.bloqueoLeer.get() || {}).failed_attempts || 0;
+  stmt.ipFallo.run(clave);
+  try { stmt.ipCaducar.run(); } catch (_) { /* limpiar no es imprescindible */ }
+  return (stmt.ipLeer.get(clave) || {}).failed_attempts || 0;
 }
 
-function bloquearAcceso(minutos) {
-  stmt.bloqueoBloquear.run(`+${Number(minutos) || 15} minutes`);
+function bloquearAcceso(ip, minutos) {
+  stmt.ipBloquear.run(`+${Number(minutos) || 15} minutes`, _ip(ip));
 }
 
-function limpiarBloqueo() {
-  stmt.bloqueoLimpiar.run();
+/** Sin direccion, limpia todas (la consola: `user.js unlock`). */
+function limpiarBloqueo(ip) {
+  if (ip === undefined) {
+    stmt.ipLimpiarTodo.run();
+    stmt.bloqueoLimpiar.run();
+    return;
+  }
+  stmt.ipLimpiar.run(_ip(ip));
+}
+
+/** La huella de la contrasena de una cuenta, para la sesion: si la contrasena
+ *  cambia, las sesiones abiertas con la de antes dejan de valer. Es el final
+ *  del hash scrypt (sal y resultado), nunca la contrasena. */
+function huellaDe(user) {
+  return String((user && user.password_hash) || '').slice(-24);
 }
 
 module.exports = {
   db, stmt, lockRemainingMinutes,
-  minutosDeBloqueo, registrarFallo, bloquearAcceso, limpiarBloqueo,
+  minutosDeBloqueo, registrarFallo, bloquearAcceso, limpiarBloqueo, huellaDe,
 };

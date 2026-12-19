@@ -12,7 +12,7 @@ const Database = require('better-sqlite3');
 const SqliteStore = require('better-sqlite3-session-store')(session);
 
 const config = require('./lib/config');
-const { stmt } = require('./lib/db');
+const { stmt, huellaDe } = require('./lib/db');
 const authRoutes = require('./routes/auth');
 const { requireAuth, redirectIfAuthenticated } = require('./lib/middleware');
 
@@ -99,11 +99,19 @@ app.get('/api/health', (req, res) => {
 // y DE QUIEN es --, porque cada cuenta tiene su propio proceso de Studio y hay
 // que enrutar al suyo. El nombre viaja en una cabecera que nginx recoge con
 // `auth_request_set`; el cuerpo va vacio a proposito.
+// (19-12-2026) Y SE MIRA LA CUENTA CADA VEZ: una sesion de una cuenta
+// desactivada, o abierta con una contrasena que ya se cambio (`user.js poner`
+// tras una fuga), dejaba seguir dentro para siempre -- la sesion es `rolling`
+// y no caduca mientras se usa. Es una lectura por clave primaria en SQLite.
 app.get('/api/_auth', (req, res) => {
   if (!req.session || !req.session.userId || !req.session.username) {
     return res.status(401).end();
   }
-  res.set('X-Studio-User', req.session.username);
+  const user = stmt.findById.get(req.session.userId);
+  if (!user || !user.is_active || req.session.huella !== huellaDe(user)) {
+    return req.session.destroy(() => res.status(401).end());
+  }
+  res.set('X-Studio-User', user.username);
   return res.status(200).end();
 });
 

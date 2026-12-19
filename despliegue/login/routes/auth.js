@@ -14,7 +14,7 @@ const rateLimit = require('express-rate-limit');
 const config = require('../lib/config');
 const { elegirCuenta, urlPanelHostinger } = require('../lib/acceso');
 const {
-  stmt, minutosDeBloqueo, registrarFallo, bloquearAcceso, limpiarBloqueo,
+  stmt, minutosDeBloqueo, registrarFallo, bloquearAcceso, limpiarBloqueo, huellaDe,
 } = require('../lib/db');
 const {
   ensureCsrfToken, verifyCsrf, requireAuth, destinoTrasLogin,
@@ -86,7 +86,8 @@ router.post('/login', loginLimiter, verifyCsrf, async (req, res) => {
     return res.status(400).json({ ok: false, error: 'Escribe la contrasena.' });
   }
 
-  const bloqueado = minutosDeBloqueo();
+  // El bloqueo es de ESTA direccion (lib/db.js): los fallos de otro no dejan fuera a nadie.
+  const bloqueado = minutosDeBloqueo(req.ip);
   if (bloqueado > 0) {
     audit(req, { success: false, reason: 'acceso_bloqueado' });
     return res.status(429).json({
@@ -99,10 +100,10 @@ router.post('/login', loginLimiter, verifyCsrf, async (req, res) => {
   const user = await elegirCuenta(password, cuentas);
 
   if (!user) {
-    const intentos = registrarFallo();
+    const intentos = registrarFallo(req.ip);
     let error = 'Contrasena incorrecta.';
     if (intentos >= config.maxFailedAttempts) {
-      bloquearAcceso(config.lockoutMinutes);
+      bloquearAcceso(req.ip, config.lockoutMinutes);
       error = `Demasiados intentos fallidos. Acceso bloqueado ${config.lockoutMinutes} minutos.`;
     }
     // Sin cuentas no hay contrasena que pueda cuadrar: se apunta como lo que
@@ -122,10 +123,11 @@ router.post('/login', loginLimiter, verifyCsrf, async (req, res) => {
     req.session.userId = user.id;
     req.session.username = user.username;
     req.session.loggedInAt = new Date().toISOString();
+    req.session.huella = huellaDe(user);   // cambiar la contrasena cierra esta sesion (server.js, /api/_auth)
     ensureCsrfToken(req);
 
     stmt.registerSuccess.run(user.id);
-    limpiarBloqueo();
+    limpiarBloqueo(req.ip);
     audit(req, { username: user.username, userId: user.id, success: true, reason: 'ok' });
 
     req.session.save((saveErr) => {
@@ -149,7 +151,7 @@ router.post('/logout', verifyCsrf, (req, res) => {
 
 router.get('/me', requireAuth, (req, res) => {
   const user = stmt.findById.get(req.session.userId);
-  if (!user || !user.is_active) {
+  if (!user || !user.is_active || req.session.huella !== huellaDe(user)) {
     return req.session.destroy(() =>
       res.status(401).json({ ok: false, error: 'Sesion no valida.' })
     );

@@ -156,7 +156,7 @@ https() {
   certbot --nginx -d "$dominio" --non-interactive --agree-tos --redirect \
     --keep-until-expiring "${correo[@]}"
   # Con certificado, la cookie de sesion vuelve a ser segura.
-  sed -i 's|^SECURE_COOKIES=.*|SECURE_COOKIES=true|; s|^APP_URL=http://|APP_URL=https://|; s|^APP_ORIGENES=http://|APP_ORIGENES=https://|' \
+  sed -i 's|^SECURE_COOKIES=.*|SECURE_COOKIES=true|; s|^APP_URL=http://|APP_URL=https://|; /^APP_ORIGENES=/ s|http://|https://|g' \
     "$RAIZ/login/.env"
   systemctl restart as-video-login
   systemctl reload nginx
