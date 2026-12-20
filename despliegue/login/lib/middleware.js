@@ -132,9 +132,11 @@ function requireAuth(req, res, next) {
 /** Si ya hay sesion, el login no tiene nada que preguntar: a su sitio. */
 function redirectIfAuthenticated(req, res, next) {
   if (!req.session || !req.session.userId) return next();
-  // El defecto de la v1 se queda como estaba (`/studio`, el panel de Node); el
-  // de la v2 es su portada, que es lo unico que sirve por ahi.
-  const casa = loginDe(req.path) === LOGIN_V2 ? '/v2/' : '/studio';
+  // El defecto de la v1 es la raiz, el mismo que tras entrar (routes/auth.js):
+  // detras de nginx `/studio` (el panel de Node) no esta publicado y caia en el
+  // estudio, que no lo tiene -- un 404 a quien abria /login ya dentro
+  // (19-12-2026). El de la v2 es su portada, que es lo unico que sirve por ahi.
+  const casa = loginDe(req.path) === LOGIN_V2 ? '/v2/' : '/';
   return res.redirect(destinoTrasLogin(req.query && req.query.next, casa));
 }
 
