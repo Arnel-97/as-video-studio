@@ -70,6 +70,7 @@ db.exec(`
     locked_until    TEXT,
     updated_at      TEXT    NOT NULL DEFAULT (datetime('now'))
   );
+  CREATE INDEX IF NOT EXISTS idx_bloqueo_ip_updated ON bloqueo_ip(updated_at);
 `);
 
 const stmt = {
@@ -155,8 +156,34 @@ function lockRemainingMinutes(user) {
  * ver la tabla `bloqueo_ip`). N fallos seguidos desde una direccion, M minutos
  * sin entrar desde ella; las demas entran. Configurables en el .env. */
 
+// Una direccion IPv6 cuenta por su /64: quien recibe un prefijo puede estrenar
+// direcciones dentro de el (las de privacidad) y, contando cada una aparte,
+// tendria N intentos por direccion en vez de N en total. Una IPv4 dentro de
+// IPv6 (::ffff:1.2.3.4) es la IPv4.
 function _ip(ip) {
-  return String(ip || 'sin-direccion');
+  let texto = String(ip || '').trim().toLowerCase();
+  if (!texto) return 'sin-direccion';
+  const v4 = texto.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (v4) return v4[1];
+  if (!texto.includes(':')) return texto;
+  texto = texto.split('%')[0];
+  const [izq, der = null] = texto.split('::');
+  const a = izq ? izq.split(':') : [];
+  const b = der === null ? [] : (der ? der.split(':') : []);
+  const ceros = der === null ? [] : Array(Math.max(0, 8 - a.length - b.length)).fill('0');
+  const grupos = [...a, ...ceros, ...b];
+  if (grupos.length !== 8 || grupos.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return texto;
+  return grupos.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, '')).join(':') + '::/64';
+}
+
+// Limpiar lo viejo no va en cada fallo (con muchas direcciones distintas seria
+// un borrado por intento): como mucho una vez por hora, y con su indice.
+let _ultimaLimpieza = 0;
+function _caducar() {
+  const ahora = Date.now();
+  if (ahora - _ultimaLimpieza < 60 * 60 * 1000) return;
+  _ultimaLimpieza = ahora;
+  try { stmt.ipCaducar.run(); } catch (_) { /* limpiar no es imprescindible */ }
 }
 
 /** Minutos que le quedan al bloqueo de esta direccion, o 0. */
@@ -175,7 +202,7 @@ function registrarFallo(ip) {
     return 1;
   }
   stmt.ipFallo.run(clave);
-  try { stmt.ipCaducar.run(); } catch (_) { /* limpiar no es imprescindible */ }
+  _caducar();
   return (stmt.ipLeer.get(clave) || {}).failed_attempts || 0;
 }
 
@@ -203,4 +230,5 @@ function huellaDe(user) {
 module.exports = {
   db, stmt, lockRemainingMinutes,
   minutosDeBloqueo, registrarFallo, bloquearAcceso, limpiarBloqueo, huellaDe,
+  claveDeBloqueo: _ip,
 };

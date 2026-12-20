@@ -11,6 +11,7 @@
  *   3. `/api/_auth` deja pasar la sesion y dice de quien es.
  *   4. Cambiar la contrasena cierra las sesiones abiertas con la de antes.
  *   5. Abrir /login ya dentro lleva a la raiz, no a `/studio` (404 detras de nginx).
+ *   6. En IPv6 cuenta el /64: estrenar direcciones del mismo prefijo no da mas intentos.
  * Sin red: todo en 127.0.0.1. Las direcciones se fingen con X-Forwarded-For
  * (el servidor confia en un proxy, como detras de nginx).
  */
@@ -107,11 +108,27 @@ async function entrar(pedir, base, password) {
     const otra = await entrar(nueva, base, 'otra-llave-distinta-456');
     const authNueva = await nueva('/api/_auth');
     ok('con la nueva se entra y la sesion pasa', otra.status === 200 && authNueva.status === 200, [otra.status, authNueva.status]);
+
+    console.log('-- 6. IPv6: estrenar direcciones del mismo /64 no da mas intentos');
+    for (let i = 0; i < 8; i += 1) await entrar(cliente(base, `2001:db8:1:2::${(i + 1).toString(16)}`), base, `mala6-${i}`);
+    const rotada = await entrar(cliente(base, '2001:0db8:0001:0002:abcd::9'), base, 'otra-llave-distinta-456');
+    ok('otra direccion del mismo /64 sigue bloqueada', rotada.status === 429, rotada.status);
+    const vecina = await entrar(cliente(base, '2001:db8:1:3::1'), base, 'otra-llave-distinta-456');
+    ok('otro /64 entra', vecina.status === 200, vecina.status);
   } catch (e) {
     ok(`la prueba se corta: ${e && e.message}`, false);
   } finally {
     srv.kill();
     fs.rmSync(datos, { recursive: true, force: true });
+  }
+  console.log('-- 7. la clave del bloqueo');
+  process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'login_clave_'));
+  process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'prueba'.repeat(8);
+  const { claveDeBloqueo } = require('../lib/db');
+  for (const [dada, esperada] of [['203.0.113.7', '203.0.113.7'], ['::ffff:203.0.113.7', '203.0.113.7'],
+    ['2001:db8:1:2::a', '2001:db8:1:2::/64'], ['2001:0DB8:0001:0002:abcd:0:0:9', '2001:db8:1:2::/64'],
+    ['fe80::1%eth0', 'fe80:0:0:0::/64'], ['', 'sin-direccion']]) {
+    ok(`${JSON.stringify(dada)} -> ${esperada}`, claveDeBloqueo(dada) === esperada, claveDeBloqueo(dada));
   }
   console.log(fallos ? `\nBLOQUEO: ${fallos} fallo(s)` : '\nBLOQUEO OK');
   process.exit(fallos ? 1 : 0);
